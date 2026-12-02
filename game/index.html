@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>MOON POST — space mail, one slingshot at a time</title>
+<style>
+  html,body{margin:0;padding:0;background:#05060f;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100%}
+  canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1080" height="1920"></canvas></div>
+<script>
+"use strict";
+// MOON POST — deliver mail pods to orbiting stations. Drag to aim, release to slingshot.
+// Gravity bends every shot. 12 deliveries finish the shift; lose 3 pods and the shift ends.
+const W = 1080, H = 1920;
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+function fit(){
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = (W * s) + "px";
+  cv.style.height = (H * s) + "px";
+}
+addEventListener("resize", fit); fit();
+
+// deterministic RNG (seeded) so playtests and recordings reproduce
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const seedParam = new URLSearchParams(location.search).get("seed");
+let rng = mulberry32(seedParam ? parseInt(seedParam, 10) : 7);
+
+// ---- audio: tiny synth, no assets ----
+let AC = null;
+function beep(freq, dur, type, gain){
+  try{
+    if(!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || "sine"; o.frequency.value = freq;
+    g.gain.setValueAtTime(gain || 0.08, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + dur);
+  }catch(e){}
+}
+
+// ---- world constants ----
+const LAUNCH = { x: W / 2, y: H - 210 };        // post station (bottom)
+const GOAL_Y = 250;                              // delivery ring height
+const SHIFT_GOAL = 12;                           // deliveries to finish the shift
+const G = 2600000;                               // gravity strength (px^3/s^2-ish, tuned)
+const POD_R = 16;
+
+let state;   // "aim" | "fly" | "over" | "win"
+let score, lives, delivered, combo, bestCombo, level;
+let planet, ring, asteroids, stars, pod, trail, particles, floaters;
+let aim = null;          // {ang, pow} while dragging / bot-set
+let dragStart = null;
+let banner = "", bannerT = 0;
+let assistGiven = false; // gravity-assist bonus once per shot
+let shotT = 0;
+
+function newStars(){
+  stars = [];
+  for(let i = 0; i < 160; i++) stars.push({ x: rng() * W, y: rng() * H, r: 1 + rng() * 2.4, tw: rng() * 6.28 });
+}
+function placePlanet(){
+  planet = { x: 200 + rng() * (W - 400), y: 780 + rng() * 420, r: 92 + rng() * 40, hue: 210 + rng() * 120 };
+}
+function placeRing(){
+  ring = { x: 180 + rng() * (W - 360), y: GOAL_Y, r: 64, vx: (40 + level * 14) * (rng() < 0.5 ? -1 : 1) };
+}
+function placeAsteroids(){
+  asteroids = [];
+  const n = Math.min(2 + Math.floor(level / 2), 6);
+  for(let i = 0; i < n; i++){
+    let x, y, r, tries = 0;
+    do{
+      x = 90 + rng() * (W - 180); y = 420 + rng() * 900; r = 26 + rng() * 22; tries++;
+    }while(tries < 20 && Math.hypot(x - planet.x, y - planet.y) < planet.r + r + 40);
+    asteroids.push({ x, y, r, rot: rng() * 6.28, vr: (rng() - 0.5) * 1.6 });
+  }
+}
+function reset(){
+  score = 0; lives = 3; delivered = 0; combo = 1; bestCombo = 1; level = 1;
+  state = "aim"; pod = null; trail = []; particles = []; floaters = [];
+  newStars(); placePlanet(); placeRing(); placeAsteroids();
+  banner = "DRAG TO AIM — RELEASE TO SLINGSHOT"; bannerT = 2.4;
+}
+function nextShot(){
+  level = 1 + Math.floor(delivered / 3);
+  placePlanet(); placeRing(); placeAsteroids();
+  pod = null; trail = []; state = "aim"; assistGiven = false; shotT = 0;
+}
+function isGolden(){ return delivered > 0 && delivered % 5 === 0; }
+
+function fire(ang, pow){
+  const sp = 620 + pow * 760;              // px/s
+  pod = { x: LAUNCH.x, y: LAUNCH.y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, golden: isGolden() };
+  trail = []; state = "fly"; shotT = 0; assistGiven = false;
+  beep(300 + pow * 300, 0.12, "triangle", 0.07);
+}
+function burst(x, y, color, n){
+  for(let i = 0; i < n; i++){
+    const a = rng() * 6.28, s = 60 + rng() * 320;
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5 + rng() * 0.5, color });
+  }
+}
+function floater(x, y, text, color){ floaters.push({ x, y, text, color, life: 1.1 }); }
+
+function deliver(){
+  delivered++;
+  const pts = 100 * combo + (pod.golden ? 150 : 0);
+  score += pts;
+  floater(ring.x, ring.y - 90, "+" + pts + (pod.golden ? " GOLDEN!" : ""), pod.golden ? "#ffd94d" : "#8ef7c8");
+  burst(ring.x, ring.y, pod.golden ? "#ffd94d" : "#8ef7c8", 26);
+  beep(660, 0.1, "sine", 0.09); setTimeout(() => beep(880, 0.12, "sine", 0.09), 70);
+  if(combo > bestCombo) bestCombo = combo;
+  combo = Math.min(5, combo + (delivered % 3 === 0 ? 1 : 0));
+  if(pod.golden){ lives = Math.min(5, lives + 1); floater(ring.x, ring.y - 150, "+1 POD", "#ffd94d"); }
+  if(delivered >= SHIFT_GOAL){ state = "win"; banner = "SHIFT COMPLETE!"; bannerT = 3; }
+  else { banner = "DELIVERED " + delivered + "/" + SHIFT_GOAL; bannerT = 1.2; nextShot(); }
+}
+function losePod(why){
+  lives--; combo = 1;
+  burst(pod.x, pod.y, "#ff7a7a", 20);
+  floater(pod.x, pod.y - 40, why, "#ff9a9a");
+  beep(140, 0.25, "sawtooth", 0.06);
+  if(lives <= 0){ state = "over"; banner = "SHIFT OVER"; bannerT = 3; }
+  else { banner = "POD LOST — " + lives + " LEFT"; bannerT = 1.2; nextShot(); }
+}
+
+// simulate one shot exactly as step() integrates it (ring moves + bounces during flight)
+function simulate(ang, pow){
+  const sp = 620 + pow * 760;
+  let x = LAUNCH.x, y = LAUNCH.y, vx = Math.cos(ang) * sp, vy = Math.sin(ang) * sp;
+  let rx = ring.x, rvx = ring.vx;
+  let minD = 1e9;
+  const dt = 1 / 240;
+  for(let i = 0; i < 240 * 6; i++){
+    rx += rvx * dt;
+    if(rx < ring.r + 20){ rx = ring.r + 20; rvx = Math.abs(rvx); }
+    if(rx > W - ring.r - 20){ rx = W - ring.r - 20; rvx = -Math.abs(rvx); }
+    const dx = planet.x - x, dy = planet.y - y;
+    const d2 = dx * dx + dy * dy, d = Math.sqrt(d2) || 1;
+    if(d < planet.r + POD_R) return { hit: false, minRingDist: minD, crash: "planet" };
+    const a = G / Math.max(d2, 9000);
+    vx += (dx / d) * a * dt; vy += (dy / d) * a * dt;
+    x += vx * dt; y += vy * dt;
+    for(const as of asteroids){ const ax = as.x - x, ay = as.y - y; if(ax * ax + ay * ay < (as.r + POD_R) * (as.r + POD_R)) return { hit: false, minRingDist: minD, crash: "asteroid" }; }
+    const ddx = rx - x, ddy = ring.y - y, rd = Math.sqrt(ddx * ddx + ddy * ddy);
+    if(rd < minD) minD = rd;
+    if(rd < ring.r) return { hit: true, minRingDist: rd };
+    if(x < -80 || x > W + 80 || y < -120 || y > H + 80) return { hit: false, minRingDist: minD };
+  }
+  return { hit: false, minRingDist: minD };
+}
+// bot: search angle/power grid with the exact simulator; set aim (preview shows), optionally fire
+function botAim(){
+  if(state !== "aim") return false;
+  let best = null;
+  for(let ai = 0; ai <= 80; ai++){
+    const ang = -Math.PI / 2 + (ai - 40) * 0.02;
+    for(let pi = 0; pi <= 12; pi++){
+      const pow = pi / 12;
+      const r = simulate(ang, pow);
+      const val = r.hit ? 10000 : -r.minRingDist;
+      if(!best || val > best.val) best = { ang, pow, val, hit: r.hit };
+    }
+  }
+  aim = { ang: best.ang, pow: best.pow };
+  return best.hit;
+}
+function botShoot(){
+  const hit = botAim();
+  if(aim) fire(aim.ang, aim.pow);
+  return hit;
+}
+
+function step(dt){
+  if(bannerT > 0) bannerT -= dt;
+  // ring drift + bounce
+  ring.x += ring.vx * dt;
+  if(ring.x < ring.r + 20){ ring.x = ring.r + 20; ring.vx = Math.abs(ring.vx); }
+  if(ring.x > W - ring.r - 20){ ring.x = W - ring.r - 20; ring.vx = -Math.abs(ring.vx); }
+  for(const as of asteroids) as.rot += as.vr * dt;
+  // particles + floaters
+  particles = particles.filter(p => (p.life -= dt) > 0);
+  for(const p of particles){ p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.98; p.vy *= 0.98; }
+  floaters = floaters.filter(f => (f.life -= dt) > 0);
+  for(const f of floaters) f.y -= 46 * dt;
+
+  if(state !== "fly" || !pod) return;
+  shotT += dt;
+  const sub = 4, sdt = dt / sub;
+  for(let i = 0; i < sub; i++){
+    const dx = planet.x - pod.x, dy = planet.y - pod.y;
+    const d2 = dx * dx + dy * dy, d = Math.sqrt(d2) || 1;
+    if(d < planet.r + POD_R){ losePod("CRASHED INTO PLANET"); return; }
+    if(!assistGiven && d < planet.r + 120 && d >= planet.r + POD_R){
+      assistGiven = true; score += 25; floater(pod.x, pod.y - 30, "GRAVITY ASSIST +25", "#9ad1ff"); beep(990, 0.08, "sine", 0.05);
+    }
+    const a = G / Math.max(d2, 9000);
+    pod.vx += (dx / d) * a * sdt; pod.vy += (dy / d) * a * sdt;
+    pod.x += pod.vx * sdt; pod.y += pod.vy * sdt;
+    for(const as of asteroids){
+      const ax = as.x - pod.x, ay = as.y - pod.y;
+      if(ax * ax + ay * ay < (as.r + POD_R) * (as.r + POD_R)){ losePod("HIT AN ASTEROID"); return; }
+    }
+    const rx = ring.x - pod.x, ry = ring.y - pod.y;
+    if(rx * rx + ry * ry < ring.r * ring.r){ deliver(); return; }
+    if(pod.x < -80 || pod.x > W + 80 || pod.y < -120 || pod.y > H + 80){ losePod("LOST IN SPACE"); return; }
+  }
+  trail.push({ x: pod.x, y: pod.y });
+  if(trail.length > 90) trail.shift();
+  if(shotT > 7){ losePod("OUT OF FUEL"); }
+}
+
+function draw(){
+  // background
+  const grd = ctx.createLinearGradient(0, 0, 0, H);
+  grd.addColorStop(0, "#0a1030"); grd.addColorStop(0.6, "#0d0a24"); grd.addColorStop(1, "#05060f");
+  ctx.fillStyle = grd; ctx.fillRect(0, 0, W, H);
+  const t = performance.now() / 1000;
+  for(const s of stars){
+    ctx.globalAlpha = 0.5 + 0.5 * Math.sin(t * 2 + s.tw);
+    ctx.fillStyle = "#cfe4ff"; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.29); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // planet
+  const pg = ctx.createRadialGradient(planet.x - planet.r * 0.35, planet.y - planet.r * 0.35, planet.r * 0.2, planet.x, planet.y, planet.r);
+  pg.addColorStop(0, "hsl(" + planet.hue + ",80%,72%)"); pg.addColorStop(1, "hsl(" + planet.hue + ",70%,32%)");
+  ctx.fillStyle = pg; ctx.beginPath(); ctx.arc(planet.x, planet.y, planet.r, 0, 6.29); ctx.fill();
+  ctx.strokeStyle = "hsla(" + planet.hue + ",90%,80%,0.35)"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(planet.x, planet.y, planet.r + 120, 0, 6.29); ctx.stroke();
+  // asteroids
+  for(const as of asteroids){
+    ctx.save(); ctx.translate(as.x, as.y); ctx.rotate(as.rot);
+    ctx.fillStyle = "#8a7f74"; ctx.beginPath();
+    for(let i = 0; i < 7; i++){ const a = i / 7 * 6.29, rr = as.r * (0.75 + ((i * 37) % 10) / 40); ctx[i ? "lineTo" : "moveTo"](Math.cos(a) * rr, Math.sin(a) * rr); }
+    ctx.closePath(); ctx.fill(); ctx.restore();
+  }
+  // delivery ring
+  ctx.strokeStyle = "#8ef7c8"; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(ring.x, ring.y, ring.r, 0, 6.29); ctx.stroke();
+  ctx.strokeStyle = "rgba(142,247,200,0.3)"; ctx.lineWidth = 16;
+  ctx.beginPath(); ctx.arc(ring.x, ring.y, ring.r + 8, 0, 6.29); ctx.stroke();
+  ctx.fillStyle = "#8ef7c8"; ctx.font = "bold 30px system-ui,sans-serif"; ctx.textAlign = "center";
+  ctx.fillText("DELIVER HERE", ring.x, ring.y - ring.r - 22);
+  // post station
+  ctx.fillStyle = "#ffd94d";
+  ctx.beginPath(); ctx.arc(LAUNCH.x, LAUNCH.y, 30, 0, 6.29); ctx.fill();
+  ctx.fillStyle = "#191419"; ctx.font = "bold 34px system-ui,sans-serif";
+  ctx.fillText("✉", LAUNCH.x, LAUNCH.y + 12);
+  ctx.fillStyle = "#ffe9a3"; ctx.font = "bold 28px system-ui,sans-serif";
+  ctx.fillText("MOON POST STATION", LAUNCH.x, LAUNCH.y + 78);
+  // aim preview
+  if(state === "aim" && aim){
+    ctx.strokeStyle = "rgba(255,255,255,0.55)"; ctx.lineWidth = 4; ctx.setLineDash([10, 12]);
+    ctx.beginPath();
+    const sp = 620 + aim.pow * 760;
+    let x = LAUNCH.x, y = LAUNCH.y, vx = Math.cos(aim.ang) * sp, vy = Math.sin(aim.ang) * sp;
+    ctx.moveTo(x, y);
+    const dt = 1 / 120;
+    for(let i = 0; i < 260; i++){
+      const dx = planet.x - x, dy = planet.y - y, d2 = dx * dx + dy * dy, d = Math.sqrt(d2) || 1;
+      if(d < planet.r + POD_R) break;
+      const a = G / Math.max(d2, 9000);
+      vx += (dx / d) * a * dt; vy += (dy / d) * a * dt; x += vx * dt; y += vy * dt;
+      if(i % 4 === 0) ctx.lineTo(x, y);
+      if(y < -60 || x < -60 || x > W + 60) break;
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  // pod + trail
+  if(pod){
+    ctx.strokeStyle = pod.golden ? "rgba(255,217,77,0.6)" : "rgba(154,209,255,0.55)"; ctx.lineWidth = 5;
+    ctx.beginPath();
+    trail.forEach((p, i) => ctx[i ? "lineTo" : "moveTo"](p.x, p.y));
+    ctx.stroke();
+    ctx.fillStyle = pod.golden ? "#ffd94d" : "#eaf6ff";
+    ctx.beginPath(); ctx.arc(pod.x, pod.y, POD_R, 0, 6.29); ctx.fill();
+    ctx.fillStyle = "#191419"; ctx.font = "bold 20px system-ui,sans-serif";
+    ctx.fillText("✉", pod.x, pod.y + 7);
+  }
+  // particles + floaters
+  for(const p of particles){ ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, 5, 0, 6.29); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  ctx.font = "bold 36px system-ui,sans-serif";
+  for(const f of floaters){ ctx.globalAlpha = Math.min(1, f.life); ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y); }
+  ctx.globalAlpha = 1;
+  // HUD
+  ctx.textAlign = "left"; ctx.fillStyle = "#ffffff"; ctx.font = "bold 44px system-ui,sans-serif";
+  ctx.fillText("MOON POST", 36, 70);
+  ctx.font = "bold 34px system-ui,sans-serif"; ctx.fillStyle = "#cfe4ff";
+  ctx.fillText("SCORE " + score, 36, 122);
+  ctx.fillText("DELIVERED " + delivered + "/" + SHIFT_GOAL, 36, 168);
+  ctx.fillText("COMBO ×" + combo, 36, 214);
+  ctx.textAlign = "right"; ctx.fillStyle = "#ffd94d";
+  ctx.fillText("PODS " + "✉".repeat(Math.max(0, lives)), W - 36, 122);
+  ctx.fillStyle = "#cfe4ff"; ctx.fillText("LEVEL " + level, W - 36, 168);
+  if(isGolden() && state === "aim"){ ctx.textAlign = "center"; ctx.fillStyle = "#ffd94d"; ctx.font = "bold 36px system-ui,sans-serif"; ctx.fillText("NEXT POD: GOLDEN (+1 POD)", W / 2, 300); }
+  // banner
+  if(bannerT > 0){
+    ctx.globalAlpha = Math.min(1, bannerT);
+    ctx.textAlign = "center"; ctx.fillStyle = "#ffffff"; ctx.font = "bold 46px system-ui,sans-serif";
+    ctx.fillText(banner, W / 2, H / 2 - 320);
+    ctx.globalAlpha = 1;
+  }
+  if(state === "over" || state === "win"){
+    ctx.fillStyle = "rgba(5,6,15,0.72)"; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center"; ctx.fillStyle = state === "win" ? "#8ef7c8" : "#ff9a9a";
+    ctx.font = "bold 84px system-ui,sans-serif";
+    ctx.fillText(state === "win" ? "SHIFT COMPLETE!" : "SHIFT OVER", W / 2, H / 2 - 120);
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 44px system-ui,sans-serif";
+    ctx.fillText("SCORE " + score, W / 2, H / 2 - 30);
+    ctx.fillText("DELIVERED " + delivered + "/" + SHIFT_GOAL + " · BEST COMBO ×" + bestCombo, W / 2, H / 2 + 40);
+    ctx.fillStyle = "#ffd94d"; ctx.font = "bold 40px system-ui,sans-serif";
+    ctx.fillText("TAP TO PLAY AGAIN", W / 2, H / 2 + 150);
+  }
+}
+
+// ---- input: drag anywhere to aim from the station, release to fire ----
+function toGame(e){
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+cv.addEventListener("pointerdown", e => {
+  if(state === "over" || state === "win"){ reset(); return; }
+  if(state !== "aim") return;
+  dragStart = toGame(e);
+});
+cv.addEventListener("pointermove", e => {
+  if(!dragStart || state !== "aim") return;
+  const p = toGame(e);
+  const dx = p.x - LAUNCH.x, dy = p.y - LAUNCH.y;
+  aim = { ang: Math.atan2(dy, dx), pow: Math.min(1, Math.sqrt(dx * dx + dy * dy) / 700) };
+});
+cv.addEventListener("pointerup", () => {
+  if(dragStart && aim && state === "aim") fire(aim.ang, aim.pow);
+  dragStart = null;
+});
+
+// ---- main loop + deterministic step hook for playtests/recordings ----
+let last = performance.now(), acc = 0;
+function frame(now){
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  acc += dt;
+  while(acc >= 1 / 60){ step(1 / 60); acc -= 1 / 60; }
+  draw();
+  requestAnimationFrame(frame);
+}
+reset();
+draw();
+// ?record=1: deterministic capture mode — no rAF loop, frames advance only via __game.step()
+if(!new URLSearchParams(location.search).get("record")) requestAnimationFrame(frame);
+
+window.__game = {
+  step(seconds){ const n = Math.round(seconds * 60); for(let i = 0; i < n; i++) step(1 / 60); draw(); },
+  botShoot, botAim, reset,
+  fireAim(){ if(aim && state === "aim") fire(aim.ang, aim.pow); },
+  setAim(ang, pow){ aim = { ang, pow }; draw(); },
+  state(){ return { state, score, lives, delivered, combo, level, ringX: ring.x, pod: pod ? { x: pod.x, y: pod.y } : null }; },
+  draw
+};
+</script>
+</body>
+</html>
